@@ -1,0 +1,30 @@
+# Self-hosted n8n for LendLoop automations.
+#   cp n8n/.env.example n8n/.env   # fill in the secrets
+#   docker compose up -d           # UI at http://localhost:5678
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:latest
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    env_file:
+      - ./n8n/.env
+    environment:
+      # Required by the LendLoop workflows:
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto # Code nodes use require('crypto') for HMAC
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false # Code nodes read secrets via $env
+      - CODE_ENABLE_STDOUT=true # mock notifications/reminders (console.log) show in `docker compose logs`
+      # General
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-UTC}
+      - TZ=${GENERIC_TIMEZONE:-UTC}
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_RUNNERS_ENABLED=true
+    extra_hosts:
+      # Lets n8n reach a local Convex backend (npx convex dev --local) on the host.
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+
+volumes:
+  n8n_data:

@@ -1,0 +1,100 @@
+{
+  "id": "lendloopErrorWf1",
+  "name": "LendLoop – Error reporter",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  },
+  "nodes": [
+    {
+      "id": "9a1f6f5e-0003-4c1a-9a01-000000000001",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "9a1f6f5e-0003-4c1a-9a01-000000000002",
+      "name": "Log + sign report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Turns a failed execution into a signed report for Convex (POST /n8n/error).\n// Also logs it, so the failure is visible even if Convex is unreachable.\nconst crypto = require('crypto');\nconst e = $input.first().json;\nconst report = {\n  executionId: String((e.execution && e.execution.id) || 'trigger-' + Date.now()),\n  workflowName: String((e.workflow && e.workflow.name) || 'unknown workflow'),\n  nodeName: (e.execution && e.execution.lastNodeExecuted) || (e.trigger && e.trigger.error && e.trigger.error.node && e.trigger.error.node.name) || undefined,\n  message: String(\n    (e.execution && e.execution.error && e.execution.error.message) ||\n    (e.trigger && e.trigger.error && e.trigger.error.message) ||\n    'Unknown error'\n  ).slice(0, 500),\n};\nconsole.error('[LendLoop] Workflow failed: ' + JSON.stringify(report));\n\nconst secret = $env.N8N_TO_CONVEX_SECRET;\nconst base = String($env.CONVEX_SITE_URL || '').replace(/\\/$/, '');\nif (!secret || !base) throw new Error('N8N_TO_CONVEX_SECRET / CONVEX_SITE_URL not configured; failure logged above');\n\nconst rawBody = JSON.stringify(report);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = crypto.createHmac('sha256', secret).update(timestamp + '.' + rawBody).digest('hex');\nreturn [{ json: { url: base + '/n8n/error', rawBody, timestamp, signature } }];\n"
+      }
+    },
+    {
+      "id": "9a1f6f5e-0003-4c1a-9a01-000000000003",
+      "name": "POST to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        0
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.url }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawBody }}",
+        "options": {
+          "timeout": 15000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Log + sign report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log + sign report": {
+      "main": [
+        [
+          {
+            "node": "POST to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}

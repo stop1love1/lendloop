@@ -1,0 +1,213 @@
+{
+  "id": "lendloopNotifyW1",
+  "name": "LendLoop – Request notification",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "lendloopErrorWf1",
+    "saveManualExecutions": true
+  },
+  "nodes": [
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000001",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "webhookId": "5f0c6a52-7b7e-4d39-9a3c-1e2d0d000001",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-notify",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000002",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Verifies X-LendLoop-Signature = HMAC-SHA256(CONVEX_TO_N8N_SECRET, \"<timestamp>.<raw body>\")\n// and rejects timestamps older than 5 minutes. Secret comes from the n8n environment.\nconst crypto = require('crypto');\nconst MAX_SKEW_SECONDS = 300;\n\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst timestamp = String(headers['x-lendloop-timestamp'] || '');\nconst signature = String(headers['x-lendloop-signature'] || '').trim().toLowerCase();\nconst secret = $env.CONVEX_TO_N8N_SECRET;\n\n// Exact bytes Convex signed: prefer the raw body captured by the Webhook node.\nlet rawBody = null;\nconst bin = item.binary && item.binary.data;\nif (bin && bin.data && bin.data !== 'filesystem-v2' && !bin.id) {\n  rawBody = Buffer.from(bin.data, 'base64').toString('utf8');\n} else if (bin) {\n  try { rawBody = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8'); } catch (e) { rawBody = null; }\n}\n// Fallback: Convex sends compact JSON.stringify output, which re-serializes identically.\nif (rawBody === null) rawBody = JSON.stringify(item.json.body);\n\nfunction reject(reason) {\n  return [{ json: { valid: false, reason } }];\n}\n\nif (!secret) return reject('CONVEX_TO_N8N_SECRET is not configured in n8n');\nif (!/^\\d{1,12}$/.test(timestamp) || !/^[0-9a-f]{64}$/.test(signature)) return reject('missing or malformed signature headers');\n\nconst now = Math.floor(Date.now() / 1000);\nif (Math.abs(now - Number(timestamp)) > MAX_SKEW_SECONDS) return reject('stale timestamp');\n\nconst expected = crypto.createHmac('sha256', secret).update(timestamp + '.' + rawBody).digest();\nconst given = Buffer.from(signature, 'hex');\nif (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) return reject('bad signature');\n\nlet payload;\ntry { payload = JSON.parse(rawBody); } catch (e) { return reject('body is not JSON'); }\nreturn [{ json: { valid: true, ...payload } }];\n"
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000003",
+      "name": "Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000004",
+      "name": "Notify (mock log)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        -100
+      ],
+      "parameters": {
+        "jsCode": "// Mock notification: dedupes by eventId (Convex retries reuse it) and logs the message.\n// Workflow static data persists across production executions of an active workflow.\nconst seen = $getWorkflowStaticData('global');\nseen.eventIds = seen.eventIds || [];\n\nconst e = $input.first().json;\nconst duplicate = seen.eventIds.includes(e.eventId);\n\nconst maskEmail = (email) => String(email || '').replace(/^(.).*(@.*)$/, '$1***$2');\nconst lines = {\n  'loan.requested': 'you have a new borrow request for',\n  'loan.approved': 'your request was approved for',\n  'loan.declined': 'your request was declined for',\n  'loan.cancelled': 'a loan was cancelled for',\n  'loan.returned': 'the loan was marked returned for',\n};\nconst subject = 'LendLoop: ' + (lines[e.eventType] || 'an update on') + ' \"' + e.toolName + '\"';\nconst text = 'Hi ' + e.recipient.firstName + ', ' + (lines[e.eventType] || 'there is an update on') + ' \"' + e.toolName +\n  '\" (' + e.startDate + ' → ' + e.endDate + '). Status: ' + e.status + '.';\n\nif (duplicate) {\n  console.log('[LendLoop] Duplicate event ' + e.eventId + ' ignored');\n} else {\n  console.log('[LendLoop] Notify ' + e.recipient.firstName + ' <' + maskEmail(e.recipient.email) + '>: ' + text);\n  seen.eventIds.push(e.eventId);\n  if (seen.eventIds.length > 1000) seen.eventIds = seen.eventIds.slice(-1000);\n}\n\nreturn [{ json: { eventId: e.eventId, duplicate, toEmail: e.recipient.email, subject, text } }];\n"
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000005",
+      "name": "Send email (disabled)",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [
+        880,
+        -100
+      ],
+      "disabled": true,
+      "notes": "Enable and attach SMTP credentials in n8n to send real email. Credentials are never exported.",
+      "parameters": {
+        "fromEmail": "LendLoop <no-reply@lendloop.example>",
+        "toEmail": "={{ $json.toEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000006",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, eventId: $('Notify (mock log)').item.json.eventId, duplicate: $('Notify (mock log)').item.json.duplicate }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "9a1f6f5e-0001-4c1a-9a01-000000000007",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        120
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'invalid signature' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid?": {
+      "main": [
+        [
+          {
+            "node": "Notify (mock log)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify (mock log)": {
+      "main": [
+        [
+          {
+            "node": "Send email (disabled)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send email (disabled)": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true
+  }
+}
